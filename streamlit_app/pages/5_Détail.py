@@ -1,15 +1,31 @@
+import os
+
 import streamlit as st
 import pandas as pd
 import plotly.graph_objects as go
 import folium
 import polyline
 from streamlit_folium import st_folium
+from sqlalchemy import create_engine
+from dotenv import load_dotenv
+
 from utils import load_data, parse_latlng, format_pace, STRAVA_ORANGE, STRAVA_BLUE, PLOT_BG, PAPER_BG
 
+load_dotenv()
+
+
 # ── Chargement des données ──
-df     = load_data()
-df_map = load_data("data/activities_map.csv")
-df_km  = load_data("data/activities_km.csv")
+@st.cache_data(ttl=3600)
+def load_enriched():
+    """Charge activities_enriched (avec sun_load, is_accompagne, description, etc.)."""
+    url = os.environ["DATABASE_URL"].replace("postgres://", "postgresql://", 1)
+    engine = create_engine(url, pool_pre_ping=True)
+    return pd.read_sql("SELECT * FROM activities_enriched", engine)
+
+
+df      = load_enriched()
+df_map  = load_data("data/activities_map.csv")
+df_km   = load_data("data/activities_km.csv")
 
 activity_id = st.session_state.get("selected_activity_id")
 
@@ -32,12 +48,20 @@ with col_title:
     st.title(activity["name"])
     st.caption(f"{activity['day_of_week']} {activity['date_fr']} à {activity['hour_fr']}")
 
-# Badges flagged / manuel
+# Description Strava (si présente)
+desc = activity.get("description", "")
+if pd.notna(desc) and str(desc).strip():
+    with st.container(border=True):
+        st.markdown(f"💬 *{desc}*")
+
+# Badges flagged / manuel / accompagnée
 badges = []
 if activity["flagged"]:
     badges.append("⚠️ Flagged par Strava")
 if activity["manual"]:
     badges.append("✍️ Saisie manuelle")
+if activity.get("is_accompagne", 0) == 1:
+    badges.append("👥 Course accompagnée (détection automatique)")
 if badges:
     st.warning("  |  ".join(badges))
 
@@ -63,6 +87,46 @@ col9.metric("PR obtenus", f"{int(activity['pr_count'])}")
 col10.metric("Pause", f"{int(activity['pause_seconds'])}s" if activity["pause_seconds"] > 0 else "Aucune")
 col11.metric("FC moyenne", f"{int(activity['average_heartrate'])} bpm" if pd.notna(activity["average_heartrate"]) else "N/A")
 col12.metric("FC max", f"{int(activity['max_heartrate'])} bpm" if pd.notna(activity["max_heartrate"]) else "N/A")
+
+st.divider()
+
+# ── Contexte météo + ensoleillement ──
+st.subheader("🌤️ Contexte météo et exposition")
+
+
+def sun_label(sun_load):
+    """Convertit l'élévation solaire en label court."""
+    if pd.isna(sun_load):
+        return "N/A", "❓"
+    if sun_load < 0.1:
+        return "Nuit", "🌙"
+    if sun_load < 15:
+        return f"Bas · {sun_load:.0f}°", "🌅"
+    if sun_load < 35:
+        return f"Moyen · {sun_load:.0f}°", "🌤️"
+    return f"Haut · {sun_load:.0f}°", "☀️"
+
+
+sun_desc, sun_emoji = sun_label(activity.get("sun_load"))
+
+col_m1, col_m2, col_m3, col_m4 = st.columns(4)
+col_m1.metric(
+    "Température",
+    f"{activity['weather_temperature']:.1f} °C" if pd.notna(activity.get("weather_temperature")) else "N/A",
+)
+col_m2.metric(
+    "Humidité",
+    f"{activity['weather_humidity']:.0f} %" if pd.notna(activity.get("weather_humidity")) else "N/A",
+)
+col_m3.metric(
+    f"{sun_emoji} Ensoleillement",
+    sun_desc,
+    help="Élévation solaire géométrique calculée à l'heure et la date de la sortie (approximation NOAA).",
+)
+col_m4.metric(
+    "Précipitations",
+    f"{activity['weather_precipitation']:.1f} mm" if pd.notna(activity.get("weather_precipitation")) else "N/A",
+)
 
 st.divider()
 
