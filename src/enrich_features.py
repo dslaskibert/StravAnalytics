@@ -213,6 +213,22 @@ def main():
     # Nettoyage colonnes utilitaires avant push
     df = df.drop(columns=["date_utc", "date_only"])
 
+        # ── Préservation des labels de clustering (si déjà calculés) ──────────────
+    # Le notebook 10 écrit cluster + cluster_name directement dans activities_enriched.
+    # On les recopie depuis l'ancienne version avant de la remplacer, pour éviter
+    # qu'un refresh_pipeline les écrase à chaque run.
+    try:
+        old = pd.read_sql(
+            "SELECT id, cluster, cluster_name FROM activities_enriched",
+            engine,
+        )
+        if not old.empty and "cluster" in old.columns:
+            df = df.merge(old, on="id", how="left")
+            n_restored = int(df["cluster"].notna().sum())
+            print(f"  cluster/cluster_name préservés : {n_restored} sorties")
+    except Exception as e:
+        print(f"  (pas de cluster préexistant : {e.__class__.__name__})")
+
     # Push Postgres
     print("\nPush activities_enriched...")
     df.to_sql("activities_enriched", engine, if_exists="replace", index=False)
