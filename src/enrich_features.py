@@ -5,9 +5,10 @@ Sortie : table Postgres `activities_enriched`.
 Features calculées :
 - Forme : volumes glissants 7/14/28/90j, n_runs, ACWR, monotonie
 - Pacing : days_since_last, pace_last_5_mean, days_since_last_fast
+- Reprise : mean_days_since_last_5, ewma_dsl (alpha ∈ {0.1, 0.2, 0.3, 0.4, 0.5})
 - Dérivées simples : pause_ratio, elev_per_km
-- Contexte météo-solaire : solar_elev, sun_load, T_x_sun (interaction thermo-solaire)
-- Contexte social : is_accompagne (règle hybride regex description + exclusion vélo + seuil pace)
+- Contexte météo-solaire : solar_elev, sun_load, T_x_sun
+- Contexte social : is_accompagne
 
 Usage :
     python src/enrich_features.py
@@ -29,7 +30,9 @@ load_dotenv()
 WINDOWS_VOL = [7, 14, 28, 90]
 WINDOW_MONOTONY = 28
 LAST_N_PACE = 5
-FAST_THRESHOLD_MIN_KM = 0.5  # une sortie est "rapide" si pace < pace_mean - 0.5 min
+LAST_N_DSL = 5                       # fenêtre pour mean_days_since_last_N
+EWMA_ALPHAS = [0.1, 0.2, 0.3, 0.4, 0.5]
+FAST_THRESHOLD_MIN_KM = 0.5
 
 # Coordonnées Compiègne pour calcul solaire géométrique
 LAT_COMPIEGNE = 49.4179
@@ -52,7 +55,7 @@ SEUIL_PACE_ACCOMPAGNE = 6.0
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Features de forme (volumes glissants, monotonie, ACWR...)
+# Features de forme
 # ──────────────────────────────────────────────────────────────────────────────
 
 def rolling_backward_sum(dates, values, days):
@@ -116,7 +119,32 @@ def days_since_last_fast(dates, paces, threshold):
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Features contexte météo-solaire
+# Features « densité de reprise » (nouvelles)
+# ──────────────────────────────────────────────────────────────────────────────
+
+def rolling_mean_days_since_last(days_since_last, n, min_periods=3):
+    """Moyenne glissante des `days_since_last` sur une fenêtre de n sorties
+    (fenêtre INCLUANT la sortie courante — captée par days_since_last[i]).
+
+    Pourquoi inclure la sortie courante : days_since_last[i] = gap(i-1, i),
+    donc l'info la plus récente est bien la valeur d'index i. On fait une
+    moyenne sur les n valeurs [i-n+1 .. i].
+    """
+    s = pd.Series(days_since_last)
+    return s.rolling(window=n, min_periods=min_periods).mean().to_numpy()
+
+
+def ewma_days_since_last(days_since_last, alpha, min_periods=3):
+    """EWMA des `days_since_last`. alpha élevé → poids concentré sur la sortie
+    courante (retombe vers days_since_last brut). alpha faible → l'info d'une
+    reprise persiste plusieurs sorties après.
+    """
+    s = pd.Series(days_since_last)
+    return s.ewm(alpha=alpha, adjust=True, min_periods=min_periods).mean().to_numpy()
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Contexte météo-solaire
 # ──────────────────────────────────────────────────────────────────────────────
 
 def solar_elevation(dt_utc, lat_deg=LAT_COMPIEGNE, lon_deg=LON_COMPIEGNE):
@@ -137,7 +165,7 @@ def solar_elevation(dt_utc, lat_deg=LAT_COMPIEGNE, lon_deg=LON_COMPIEGNE):
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Flag course accompagnée (règle hybride)
+# Flag course accompagnée
 # ──────────────────────────────────────────────────────────────────────────────
 
 def compute_is_accompagne(df):
@@ -196,7 +224,15 @@ def main():
         df["date_only"], df["pace_min_km"], FAST_THRESHOLD_MIN_KM
     )
 
-    # Contexte météo-solaire
+    # ── Features « densité de reprise » ───────────────────────────────────────
+    print(f"Calcul densité de reprise (mean_{LAST_N_DSL}, EWMA alphas={EWMA_ALPHAS})...")
+    df[f"mean_days_since_last_{LAST_N_DSL}"] = rolling_mean_days_since_last(
+        df["days_since_last"], LAST_N_DSL
+    )
+    for a in EWMA_ALPHAS:
+        tag = f"ewma_dsl_a{int(a*10):02d}"   # ewma_dsl_a01, a02, ..., a05
+        df[tag] = ewma_days_since_last(df["days_since_last"], alpha=a)
+
     print("Calcul élévation solaire géométrique...")
     df["solar_elev"] = df["start_date_local"].apply(solar_elevation)
     df["sun_load"] = df["solar_elev"].clip(lower=0)
@@ -213,10 +249,7 @@ def main():
     # Nettoyage colonnes utilitaires avant push
     df = df.drop(columns=["date_utc", "date_only"])
 
-        # ── Préservation des labels de clustering (si déjà calculés) ──────────────
-    # Le notebook 10 écrit cluster + cluster_name directement dans activities_enriched.
-    # On les recopie depuis l'ancienne version avant de la remplacer, pour éviter
-    # qu'un refresh_pipeline les écrase à chaque run.
+    # ── Préservation des labels de clustering ─────────────────────────────────
     try:
         old = pd.read_sql(
             "SELECT id, cluster, cluster_name FROM activities_enriched",
@@ -237,13 +270,15 @@ def main():
     # Récap
     new_cols = [c for c in df.columns if c.startswith(("vol_", "n_runs_", "acwr_",
                                                         "monotony_", "pace_last_",
-                                                        "days_since_"))]
+                                                        "days_since_", "mean_days_since_",
+                                                        "ewma_dsl_"))]
     new_cols += ["pause_ratio", "elev_per_km",
                  "solar_elev", "sun_load", "T_x_sun",
                  "is_accompagne"]
     print(f"\nColonnes ajoutées : {new_cols}")
-    print("\nStats des nouvelles features :")
-    print(df[new_cols].describe().round(2))
+    print("\nStats des nouvelles features de reprise :")
+    reprise_cols = [c for c in df.columns if c.startswith(("mean_days_since_", "ewma_dsl_"))]
+    print(df[reprise_cols].describe().round(2))
 
 
 if __name__ == "__main__":
