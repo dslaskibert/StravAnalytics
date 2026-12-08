@@ -1,14 +1,16 @@
 """
-Page Analyse - résultats scientifiques du TZ.
+Page Analyse — résultats scientifiques du TZ (v3 avec reprise_density).
 
 Deux modèles ajustés en live :
-  - Modèle mixte par-km : décomposition de variance (4 blocs) + negative split
-  - Modèle OLS par-sortie : effet marginal T × sun + simulateur interactif
-    (le mixte dilue l'effet T × sun à cause de la confusion saisonnière avec
-     is_accompagne ; le par-sortie le montre plus clairement)
+  - Modèle mixte par-km (H3 final du nb 08) : décomposition de variance (4 blocs)
+    + negative split + coefs. Inclut `reprise_density` (significatif à cette
+    granularité, p≈0.04).
+  - Modèle OLS par-sortie (H2 final du nb 07) : effet marginal T × sun
+    + simulateur interactif. `reprise_density` testée mais écartée ici (p=0.35,
+    asymétrie de granularité à documenter).
 
-Les features dérivées (sun_load, T_x_sun, is_accompagne) sont déjà en base
-depuis `src/enrich_features.py` → lecture directe, pas de recalcul ici.
+Les features dérivées (sun_load, T_x_sun, is_accompagne, ewma_dsl_a01 alias
+reprise_density) sont déjà en base depuis `src/enrich_features.py`.
 
 Les deux modèles sont fittés au chargement et cachés 1 h.
 """
@@ -39,19 +41,26 @@ def load_enriched():
     engine = create_engine(url, pool_pre_ping=True)
     df_act = pd.read_sql("SELECT * FROM activities_enriched", engine)
     df_km = pd.read_sql("SELECT * FROM activities_km", engine)
+    # Alias reprise_density
+    if "reprise_density" not in df_act.columns and "ewma_dsl_a01" in df_act.columns:
+        df_act["reprise_density"] = df_act["ewma_dsl_a01"]
     return df_act, df_km
 
 
 @st.cache_data(ttl=3600)
 def fit_models(df_km_raw, df_act_raw):
-    """Modèle mixte par-km (pour décomposition et negative split)
-       + modèle OLS par-sortie (pour figure météo + simulateur).
-    Les features sun_load, T_x_sun, is_accompagne sont déjà en base."""
+    """Modèle mixte par-km H3 final (avec reprise_density) + modèle OLS
+    par-sortie H2 final (sans reprise_density, écartée à ce niveau p=0.35)."""
+
+    # Defensive : alias reprise_density (le cache peut livrer un df sans)
+    if "reprise_density" not in df_act_raw.columns and "ewma_dsl_a01" in df_act_raw.columns:
+        df_act_raw = df_act_raw.copy()
+        df_act_raw["reprise_density"] = df_act_raw["ewma_dsl_a01"]
 
     # ── Merge km × sortie pour le mixte
     act_cols = ["id", "distance_km", "weather_temperature", "weather_humidity",
                 "elev_per_km", "pace_last_5_mean", "pace_min_km", "start_date_local",
-                "sun_load", "T_x_sun", "is_accompagne"]
+                "sun_load", "T_x_sun", "is_accompagne", "reprise_density"]
     df = df_km_raw.merge(df_act_raw[act_cols], left_on="activity_id", right_on="id")
     df = df.rename(columns={
         "pace_min_per_km": "pace_km",
@@ -66,6 +75,7 @@ def fit_models(df_km_raw, df_act_raw):
         & (df["dist_totale_km"] >= 1)
         & (df["dist_totale_km"] < 30)
         & (df["pace_last_5_mean"].notna())
+        & (df["reprise_density"].notna())
     )
     dfm = df[mask].copy()
     counts = dfm.groupby("activity_id")["km_index"].transform("count")
@@ -77,18 +87,20 @@ def fit_models(df_km_raw, df_act_raw):
     var_between_null = float(null_model.cov_re.iloc[0, 0])
     var_within_null = float(null_model.scale)
 
-    # ── Modèle mixte complet
+    # ── Modèle mixte H3 final (avec reprise_density)
     formula_mixte = ("pace_km ~ weather_temperature + I(weather_temperature**2) "
                      "+ dist_totale_km + pace_last_5_mean "
                      "+ fraction_completed + avg_grade_pct "
-                     "+ T_x_sun + I(T_x_sun**2) + is_accompagne")
+                     "+ T_x_sun + I(T_x_sun**2) + is_accompagne "
+                     "+ reprise_density")
     full = smf.mixedlm(formula_mixte, data=dfm, groups=dfm["activity_id"])\
         .fit(method=["bfgs", "powell", "cg"])
     var_between_full = float(full.cov_re.iloc[0, 0])
     var_within_full = float(full.scale)
 
-    # ── Modèle OLS par-sortie (pour figure météo + simulateur)
-    df_act_filt = df_act_raw[(df_act_raw["distance_km"] >= 1) & (df_act_raw["distance_km"] < 30)].copy()
+    # ── Modèle OLS par-sortie H2 final (sans reprise_density, p=0.35 à ce niveau)
+    df_act_filt = df_act_raw[(df_act_raw["distance_km"] >= 1)
+                              & (df_act_raw["distance_km"] < 30)].copy()
     df_act_filt = df_act_filt.dropna(subset=["pace_last_5_mean"])
     formula_sortie = ("pace_min_km ~ weather_temperature + I(weather_temperature**2) "
                       "+ distance_km + elev_per_km + pace_last_5_mean "
@@ -112,20 +124,41 @@ def fit_models(df_km_raw, df_act_raw):
 # UI
 # ──────────────────────────────────────────────────────────────────────────────
 
-st.title("📊 Analyse - Qu'est-ce qui explique ma pace ?")
-st.caption("Résultats des modèles statistiques sur mes sorties running (projet TZ)")
+st.title("📊 Analyse — Qu'est-ce qui explique ma pace ?")
+st.caption("Résultats des modèles statistiques sur mes sorties running (projet TZ, v3)")
+
+# Bouton d'urgence pour vider le cache streamlit
+if st.button("🔄 Clear cache", help="Si des colonnes manquent après un refresh pipeline"):
+    st.cache_data.clear()
+    st.rerun()
 
 df_act, df_km = load_enriched()
+
+# ── Vérification robuste : alias reprise_density ou message d'erreur clair ───
+if "reprise_density" not in df_act.columns:
+    if "ewma_dsl_a01" in df_act.columns:
+        df_act = df_act.copy()
+        df_act["reprise_density"] = df_act["ewma_dsl_a01"]
+    else:
+        st.error(
+            "❌ La colonne `ewma_dsl_a01` est absente de `activities_enriched`.\n\n"
+            "**Fix** : depuis la racine du projet, lance :\n"
+            "```\npython src/enrich_features.py\n```\n"
+            "Puis clique sur **🔄 Clear cache** ci-dessus (ou menu ⋮ → Clear cache → Rerun)."
+        )
+        with st.expander("Diagnostic : colonnes disponibles dans activities_enriched"):
+            st.write(sorted(df_act.columns.tolist()))
+        st.stop()
 
 with st.spinner("Ajustement des modèles…"):
     res = fit_models(df_km, df_act)
 
 dfm = res["dfm"]
 df_act_filt = res["df_act_filt"]
-full = res["full_model"]            # mixte
-m_sortie = res["model_sortie"]      # par-sortie
-pf = full.fe_params                 # coefs mixte
-ps = m_sortie.params                # coefs par-sortie
+full = res["full_model"]            # mixte H3
+m_sortie = res["model_sortie"]      # OLS H2
+pf = full.fe_params
+ps = m_sortie.params
 
 total_var = res["var_between_null"] + res["var_within_null"]
 feat_between = res["var_between_null"] - res["var_between_full"]
@@ -138,33 +171,38 @@ pct_jour = res["var_between_full"] / total_var * 100
 pct_bruit = res["var_within_full"] / total_var * 100
 
 sigma_total_s = np.sqrt(total_var) * 60
-
 coef_acc_mixte = pf.get("is_accompagne", 0)
 acc_sec_mixte = coef_acc_mixte * 60
+coef_reprise = pf.get("reprise_density", 0)
+p_reprise = full.pvalues.get("reprise_density", 1)
+
 
 # ── Hero : 4 KPI ─────────────────────────────────────────────────────────────
-st.subheader("Décomposition de la variance de ma pace instantanée (modèle mixte par-km)")
+
+st.subheader("Décomposition de la variance de ma pace instantanée (modèle mixte H3 final)")
 
 col1, col2, col3, col4 = st.columns(4)
 col1.metric("Expliqué par les features", f"{pct_feat:.0f} %",
-            help="T°, forme, distance, D+/km, position dans la sortie, pente, ensoleillement, flag accompagnée")
+            help="T°, forme, distance, D+/km, position dans la sortie, pente, ensoleillement, flag accompagnée, densité de reprise")
 col2.metric("Forme du jour (résiduelle)", f"{pct_jour:.0f} %",
-            help="Variabilité jour à jour non expliquée par les variables mesurées")
+            help="Variabilité jour à jour non expliquée (sommeil, nutrition, humeur, fatigue cumulée)")
 col3.metric("Bruit intra-sortie", f"{pct_bruit:.0f} %",
-            help="Variation km à km au sein d'une même sortie")
+            help="Variation km à km au sein d'une même sortie — plancher irréductible sans data physio continue")
 col4.metric("Impact course accompagnée", f"+{acc_sec_mixte:.0f} s/km",
             help="Coef du flag is_accompagne dans le modèle mixte")
 
 st.caption(f"σ total de la pace instantanée : **{sigma_total_s:.1f} s/km** · "
            f"basée sur {len(dfm)} km dans {dfm['activity_id'].nunique()} sorties")
 
+
 # ── Section 1 : barres empilées ──────────────────────────────────────────────
+
 st.divider()
 st.subheader("Les quatre composantes de ma variance")
 
 parts = [
-    ("Features - contexte sortie", pct_feat_sortie, STRAVA_ORANGE),
-    ("Features - avancement intra-sortie", pct_feat_km, STRAVA_BLUE),
+    ("Features — contexte sortie", pct_feat_sortie, STRAVA_ORANGE),
+    ("Features — avancement intra-sortie", pct_feat_km, STRAVA_BLUE),
     ("Forme du jour résiduelle", pct_jour, "#4A4E69"),
     ("Bruit intra-sortie", pct_bruit, "#9A9DA6"),
 ]
@@ -193,17 +231,19 @@ st.plotly_chart(fig_decomp, use_container_width=True)
 
 with st.expander("Comment lire ce graphique"):
     st.markdown(f"""
-    - **Features contexte sortie** ({pct_feat_sortie:.1f} %) : T°, ensoleillement, flag course accompagnée, distance, forme physique récente.
+    - **Features contexte sortie** ({pct_feat_sortie:.1f} %) : T°, ensoleillement, flag course accompagnée, distance, forme physique récente, densité de reprise.
     - **Features avancement** ({pct_feat_km:.1f} %) : fraction complétée (negative split) et pente locale.
     - **Forme du jour résiduelle** ({pct_jour:.1f} %) : variabilité entre sorties encore non expliquée.
-      Facteurs non capturés : sommeil, nutrition, humeur, fatigue cumulée.
-    - **Bruit intra-sortie** ({pct_bruit:.1f} %) : micro-variations km à km (feux, pauses, fractionnés informels).
+      Facteurs probables non capturés : sommeil, nutrition, humeur, fatigue cumulée.
+    - **Bruit intra-sortie** ({pct_bruit:.1f} %) : micro-variations km à km (feux, pauses, fractionnés informels) — **plancher irréductible** sans data physiologique continue (FC haute-fréquence, HRV, sommeil).
 
     L'**ICC** du modèle null est de **{res['var_between_null']/(res['var_between_null']+res['var_within_null']):.2f}** :
     ma pace est bien plus déterminée par *quel jour je cours* que par *où je suis dans la sortie*.
     """)
 
+
 # ── Section 2 : météo + ensoleillement (modèle par-sortie) ───────────────────
+
 st.divider()
 st.subheader("🌡️ Météo + ensoleillement : la vraie chaleur ressentie")
 
@@ -212,10 +252,10 @@ L'intuition "la température ralentit" cache en réalité un effet plus subtil :
 **ce qui ralentit vraiment, c'est l'interaction entre la T° et l'ensoleillement**.
 25 °C à 22 h en été (soleil couché) n'est pas la même expérience que 25 °C à 14 h en mai (soleil au zénith).
 
-*Cette figure et le simulateur sont basés sur le modèle par-sortie (R²_adj = {m_sortie.rsquared_adj:.2f}),
+*Cette figure et le simulateur sont basés sur le **modèle OLS par-sortie** (R²_adj = {m_sortie.rsquared_adj:.2f}),
 où l'interaction T × sun est significative (p (T × sun)² = {m_sortie.pvalues['I(T_x_sun ** 2)']:.3f}).
-Le modèle mixte par-km la dilue à cause d'une confusion saisonnière avec le flag accompagnée —
-voir plus bas dans la section Limites.*
+Le modèle mixte par-km dilue T × sun à cause d'une confusion saisonnière avec `is_accompagne` —
+voir la section Limites plus bas.*
 """)
 
 med_dist_s = df_act_filt["distance_km"].median()
@@ -225,7 +265,7 @@ med_pace5_s = df_act_filt["pace_last_5_mean"].median()
 
 def predict_pace_sortie(T, sun, is_acc=0, dist=med_dist_s,
                         elev=med_elev_s, pace5=med_pace5_s):
-    """Pace prédite au niveau sortie (modèle OLS par-sortie)."""
+    """Pace prédite au niveau sortie (OLS H2 final)."""
     T_x_sun = T * sun / 100
     return (ps["Intercept"]
             + ps["weather_temperature"] * T
@@ -240,44 +280,32 @@ def predict_pace_sortie(T, sun, is_acc=0, dist=med_dist_s,
 
 T_min, T_max = -2, 32
 T_grid = np.linspace(T_min, T_max, 100)
-
 pace_ombre = [predict_pace_sortie(T, sun=0) for T in T_grid]
 pace_soleil = [predict_pace_sortie(T, sun=50) for T in T_grid]
 
 fig_meteo = go.Figure()
-
 fig_meteo.add_trace(go.Scatter(
-    x=df_act["weather_temperature"],
-    y=df_act["pace_min_km"],
+    x=df_act["weather_temperature"], y=df_act["pace_min_km"],
     mode="markers",
-    marker=dict(
-        size=8,
-        color=df_act["sun_load"],
-        colorscale="YlOrRd",
-        showscale=True,
-        colorbar=dict(title="Élévation<br>solaire (°)"),
-        line=dict(width=0.5, color="rgba(255,255,255,0.3)"),
-    ),
+    marker=dict(size=8, color=df_act["sun_load"], colorscale="YlOrRd",
+                showscale=True,
+                colorbar=dict(title="Élévation<br>solaire (°)"),
+                line=dict(width=0.5, color="rgba(255,255,255,0.3)")),
     name="Mes sorties",
     hovertemplate="T°: %{x:.1f}°C<br>Pace: %{y:.2f} min/km<extra></extra>",
 ))
-
 fig_meteo.add_trace(go.Scatter(
-    x=T_grid, y=pace_ombre,
-    mode="lines",
+    x=T_grid, y=pace_ombre, mode="lines",
     line=dict(color="#4A4E69", width=3, dash="dash"),
     name="À l'ombre (sun = 0°, nuit)",
     hovertemplate="T°: %{x:.1f}°C<br>Pace prédite: %{y:.2f} min/km<extra></extra>",
 ))
-
 fig_meteo.add_trace(go.Scatter(
-    x=T_grid, y=pace_soleil,
-    mode="lines",
+    x=T_grid, y=pace_soleil, mode="lines",
     line=dict(color=STRAVA_ORANGE, width=3),
     name="Plein soleil (sun = 50°, midi d'été)",
     hovertemplate="T°: %{x:.1f}°C<br>Pace prédite: %{y:.2f} min/km<extra></extra>",
 ))
-
 fig_meteo.update_layout(
     plot_bgcolor=PLOT_BG, paper_bgcolor=PAPER_BG,
     font=dict(color="white"),
@@ -288,10 +316,11 @@ fig_meteo.update_layout(
 )
 st.plotly_chart(fig_meteo, use_container_width=True)
 
-# ── Simulateur interactif ────────────────────────────────────────────────────
+# ── Simulateur ────────────────────────────────────────────────────────────────
+
 st.markdown("### 🎛️ Simulateur : combien va me ralentir le soleil ?")
-st.caption("Fais varier température et ensoleillement pour voir la pace prédite à conditions médianes "
-           "(distance, pente et forme physique = médianes de mes sorties, hors sortie accompagnée).")
+st.caption("Fais varier T° et ensoleillement pour voir la pace prédite à conditions médianes "
+           "(distance, pente et forme physique = médianes, hors sortie accompagnée).")
 
 sim_cols = st.columns([2, 2, 3])
 with sim_cols[0]:
@@ -306,30 +335,16 @@ with sim_cols[2]:
     if pace_sec == 60:
         pace_min += 1
         pace_sec = 0
-
     pace_ref = predict_pace_sortie(15, 0)
     delta_s = (pace_sim - pace_ref) * 60
+    st.metric("Pace prédite",
+              f"{pace_min}:{pace_sec:02d} min/km",
+              delta=f"{delta_s:+.0f} s/km vs 15°C ombre",
+              delta_color="inverse")
 
-    st.metric(
-        "Pace prédite",
-        f"{pace_min}:{pace_sec:02d} min/km",
-        delta=f"{delta_s:+.0f} s/km vs 15°C ombre",
-        delta_color="inverse",
-    )
-
-with st.expander("Interprétation"):
-    st.markdown(f"""
-    - À **T° égale**, l'écart entre les deux courbes (ombre vs plein soleil)
-      donne l'effet d'exposition. L'écart grandit avec la T°.
-    - La figure et le simulateur reposent sur le **modèle par-sortie** (R²_adj = {m_sortie.rsquared_adj:.2f}),
-      qui isole l'effet T × sun sans la structure hiérarchique.
-    - Dans le **modèle mixte par-km** (section Coefficients plus bas),
-      les coefs T × sun deviennent non-significatifs car les sorties accompagnées
-      étaient concentrées en été chaud → **confusion saisonnière entre contexte social et météo**.
-      Résultat honnête à documenter, pas à cacher.
-    """)
 
 # ── Section 3 : Course accompagnée ───────────────────────────────────────────
+
 st.divider()
 st.subheader("👥 Course accompagnée : la variable manquante")
 
@@ -346,54 +361,57 @@ acc_cols[2].metric("Ralentissement moyen", f"+{delta_mean:.0f} s/km",
                    help=f"Coef dans le modèle mixte : +{acc_sec_mixte:.0f} s/km (effet marginal, autres variables contrôlées)")
 
 fig_acc = go.Figure()
-fig_acc.add_trace(go.Box(
-    y=pace_solo, name=f"Solo (n={len(pace_solo)})",
-    marker_color=STRAVA_BLUE, boxmean=True,
-))
-fig_acc.add_trace(go.Box(
-    y=pace_acc, name=f"Accompagnée (n={len(pace_acc)})",
-    marker_color=STRAVA_ORANGE, boxmean=True,
-))
+fig_acc.add_trace(go.Box(y=pace_solo, name=f"Solo (n={len(pace_solo)})",
+                         marker_color=STRAVA_BLUE, boxmean=True))
+fig_acc.add_trace(go.Box(y=pace_acc, name=f"Accompagnée (n={len(pace_acc)})",
+                         marker_color=STRAVA_ORANGE, boxmean=True))
 fig_acc.update_layout(
-    plot_bgcolor=PLOT_BG, paper_bgcolor=PAPER_BG,
-    font=dict(color="white"),
+    plot_bgcolor=PLOT_BG, paper_bgcolor=PAPER_BG, font=dict(color="white"),
     yaxis=dict(gridcolor="#3D3D42", title="Pace (min/km)", autorange="reversed"),
     height=400, showlegend=False,
     title=dict(text="Distribution des pace par groupe", font=dict(size=14)),
 )
 st.plotly_chart(fig_acc, use_container_width=True)
 
-st.markdown("**Les sorties flaggées comme accompagnées :**")
-cols_show = ["start_date_local", "name", "description", "distance_km", "pace_min_km"]
-cols_show = [c for c in cols_show if c in df_act.columns]
-df_show = df_act[df_act["is_accompagne"] == 1][cols_show].copy()
-df_show["start_date_local"] = pd.to_datetime(df_show["start_date_local"]).dt.strftime("%Y-%m-%d")
-df_show = df_show.rename(columns={
-    "start_date_local": "Date", "name": "Titre Strava",
-    "description": "Description", "distance_km": "Distance (km)",
-    "pace_min_km": "Pace (min/km)",
-})
-df_show["Distance (km)"] = df_show["Distance (km)"].round(2)
-df_show["Pace (min/km)"] = df_show["Pace (min/km)"].round(2)
-st.dataframe(df_show, use_container_width=True, hide_index=True)
 
-with st.expander("Règle de détection (voir `src/enrich_features.py`)"):
-    st.markdown("""
-    Règle hybride à 3 conditions, appliquée automatiquement sur chaque sortie
-    lors de l'étape d'enrichissement du pipeline (`enrich_features.py`) :
+# ── Section 4 : Densité de reprise (nouveauté v3) ───────────────────────────
 
-    1. **Indicateur dans la description Strava** : regex sur mots-clés
-       (`avec X`, `parents`, prénoms famille/proches, `#LanaRun`, `LanaRun#N`, etc.)
-    2. **Pas d'exclusion explicite** : filtre les cas "accompagnateur à vélo"
-       (`au vélo`, `cycliste`, `vtt`)
-    3. **Pace réellement lente** : seuil absolu `pace ≥ 6 min/km`.
-       Permet de rattraper les cas où le partenaire tient le rythme solo (frère qui a progressé, par ex.).
+st.divider()
+st.subheader("🔄 Densité de reprise : la régularité qui compte au niveau km")
 
-    Approche méthodologiquement supérieure à l'annotation manuelle pure :
-    reproductible, automatisable sur futures sorties, et validable par inspection des cas limites.
-    """)
+st.markdown(f"""
+Nouvelle feature ajoutée à la v3 : **`reprise_density`**, une moyenne exponentielle
+(EWMA α=0.1, demi-vie ≈ 6.6 sorties) des `days_since_last`. Elle capture la régularité
+de la pratique sur plusieurs sorties successives, là où `days_since_last` ne voit que
+le gap isolé depuis la dernière sortie.
 
-# ── Section 4 : Negative split (modèle mixte) ────────────────────────────────
+**Asymétrie de granularité à défendre honnêtement** :
+- **Significative dans le modèle mixte par-km** : coef = +{coef_reprise*60:.1f} s/km par jour, p = {p_reprise:.3f}.
+  Passer d'une pratique quotidienne (reprise ≈ 1 j) à épisodique (≈ 15 j) coûte ≈ {coef_reprise*60*14:.0f} s/km.
+- **Non-significative en OLS par-sortie** (p ≈ 0.35) : la régularité joue sur la *variance intra-sortie*
+  (que le mixte capture) plus que sur la pace moyenne par sortie (que l'OLS mesure).
+""")
+
+# Figure : distribution de reprise_density colorée par cluster (si dispo)
+fig_rep = go.Figure()
+fig_rep.add_trace(go.Histogram(
+    x=df_act["reprise_density"].dropna(),
+    nbinsx=30,
+    marker=dict(color=STRAVA_ORANGE, line=dict(color="white", width=0.5)),
+    name="Toutes sorties",
+))
+fig_rep.update_layout(
+    plot_bgcolor=PLOT_BG, paper_bgcolor=PAPER_BG, font=dict(color="white"),
+    xaxis=dict(gridcolor="#3D3D42", title="Densité de reprise (j, EWMA α=0.1 des days_since_last)"),
+    yaxis=dict(gridcolor="#3D3D42", title="Nombre de sorties"),
+    height=320, showlegend=False,
+    title=dict(text="Distribution de ma densité de reprise", font=dict(size=14)),
+)
+st.plotly_chart(fig_rep, use_container_width=True)
+
+
+# ── Section 5 : Negative split (modèle mixte) ────────────────────────────────
+
 st.divider()
 st.subheader("🏃‍♂️ Pattern de pacing : negative split")
 
@@ -403,15 +421,15 @@ accel_sec = -coef_frac * 60
 
 col_x, col_y = st.columns(2)
 col_x.metric("Accélération du 1er au dernier km", f"{accel_sec:.1f} s/km",
-             help="Effet marginal de fraction_completed (modèle mixte), conditions médianes")
+             help="Effet marginal de fraction_completed (modèle mixte H3), conditions médianes")
 col_y.metric("Significativité", f"p = {p_frac:.1e}")
 
-# Médianes au niveau km pour la figure negative split (modèle mixte)
 med_T_km = dfm["weather_temperature"].median()
 med_dist_km = dfm["dist_totale_km"].median()
 med_pace5_km = dfm["pace_last_5_mean"].median()
 med_grade_km = dfm["avg_grade_pct"].median()
 med_T_x_sun_km = dfm["T_x_sun"].median()
+med_reprise_km = dfm["reprise_density"].median()
 
 frac_grid = np.linspace(0, 1, 50)
 pred_frac = (pf["Intercept"]
@@ -423,7 +441,8 @@ pred_frac = (pf["Intercept"]
              + pf["avg_grade_pct"] * med_grade_km
              + pf["T_x_sun"] * med_T_x_sun_km
              + pf["I(T_x_sun ** 2)"] * med_T_x_sun_km**2
-             + pf["is_accompagne"] * 0)
+             + pf["is_accompagne"] * 0
+             + pf["reprise_density"] * med_reprise_km)
 
 dfm_centered = dfm.copy()
 dfm_centered["pace_centered"] = dfm_centered.groupby("activity_id")["pace_km"].transform(
@@ -440,14 +459,12 @@ fig_split.add_trace(go.Scatter(
     hoverinfo="skip",
 ))
 fig_split.add_trace(go.Scatter(
-    x=frac_grid, y=pred_frac,
-    mode="lines",
+    x=frac_grid, y=pred_frac, mode="lines",
     line=dict(color=STRAVA_ORANGE, width=4),
     name=f"Effet marginal : -{accel_sec:.1f} s/km",
 ))
 fig_split.update_layout(
-    plot_bgcolor=PLOT_BG, paper_bgcolor=PAPER_BG,
-    font=dict(color="white"),
+    plot_bgcolor=PLOT_BG, paper_bgcolor=PAPER_BG, font=dict(color="white"),
     xaxis=dict(gridcolor="#3D3D42", title="Fraction de la sortie complétée", tickformat=",.0%"),
     yaxis=dict(gridcolor="#3D3D42", title="Pace (min/km)", autorange="reversed"),
     legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
@@ -457,15 +474,18 @@ st.plotly_chart(fig_split, use_container_width=True)
 
 with st.expander("Interprétation"):
     st.markdown(f"""
-    - J'accélère **systématiquement en fin de sortie** : -{accel_sec:.1f} s/km entre le premier km et le dernier (p = {p_frac:.1e}).
+    - J'accélère **systématiquement en fin de sortie** : -{accel_sec:.1f} s/km entre le premier km
+      et le dernier (p = {p_frac:.1e}).
     - Pattern **negative split**, l'une des 5 stratégies génériques identifiées par Pryor et al. (2020).
-    - L'amplitude est robuste au contrôle de la T°, de l'ensoleillement, de la distance, de la pente locale,
-      de la forme physique récente et du contexte social : c'est bien un **choix de pacing**, pas un artefact.
+    - Amplitude robuste au contrôle de T°, ensoleillement, distance, pente locale,
+      forme physique récente, contexte social et régularité de pratique : **choix de pacing**, pas artefact.
     """)
 
-# ── Section 5 : coefs ───────────────────────────────────────────────────────
+
+# ── Section 6 : coefs ────────────────────────────────────────────────────────
+
 st.divider()
-st.subheader("📐 Coefficients du modèle mixte final")
+st.subheader("📐 Coefficients du modèle mixte final (H3)")
 
 coef_df = pd.DataFrame({
     "Coefficient": full.fe_params.round(4),
@@ -476,24 +496,33 @@ coef_df = pd.DataFrame({
 coef_df.index.name = "Variable"
 st.dataframe(coef_df, use_container_width=True)
 
-st.caption(f"Modèle mixte : `pace_km ~ T + T² + dist_totale + pace_last_5 + fraction_completed "
-           f"+ avg_grade + T × sun + (T × sun)² + is_accompagne + (1 | activity_id)` · "
+st.caption(f"Modèle mixte H3 : `pace_km ~ T + T² + dist_totale + pace_last_5 + fraction_completed "
+           f"+ avg_grade + T × sun + (T × sun)² + is_accompagne + reprise_density + (1 | activity_id)` · "
            f"n = {int(full.nobs)} km, {dfm['activity_id'].nunique()} sorties")
 
-# ── Caveat ──────────────────────────────────────────────────────────────────
+
+# ── Caveat ───────────────────────────────────────────────────────────────────
+
 st.divider()
 with st.container(border=True):
-    n_sans_desc = (df_act["description"].isna() | (df_act["description"].astype(str).str.strip() == "")).sum()
+    n_sans_desc = (df_act["description"].isna()
+                    | (df_act["description"].astype(str).str.strip() == "")).sum()
     st.markdown(f"""
-    **Limites de l'analyse**
+    **Limites et asymétries méthodologiques**
     - **{pct_jour:.0f} % de forme du jour résiduelle** encore inexpliquée. Facteurs probables non mesurés :
-      sommeil, nutrition, humeur, fatigue cumulée.
-    - **{n_accompagne} sorties flaggées accompagnées** sur {len(df_act)} : le coefficient est basé sur un petit nombre d'observations positives.
-    - **{n_sans_desc} sorties sans description Strava** :
-      elles ne peuvent pas être flaggées, qu'elles aient été accompagnées ou non. Biais potentiel.
-    - **Effet thermique brut non significatif** dans le modèle mixte final une fois `is_accompagne` ajouté : confusion saisonnière
-      (les sorties accompagnées étaient concentrées en été chaud). La figure météo repose sur le modèle par-sortie qui isole mieux l'effet.
-    - **FC exclue** du modèle principal (seulement les sorties post-Garmin l'ont). À réintégrer sur sous-échantillon.
-    - La question TZ officielle porte sur l'allure *instantanée* : le modèle par-km en est l'approximation la plus fine
-      permise par la data (après le point par point, trop autocorrélé).
+      sommeil, nutrition, humeur, fatigue cumulée, HRV.
+    - **{pct_bruit:.0f} % de bruit intra-sortie** = **plancher irréductible** sans data physiologique continue.
+      Ajouté aux ~{pct_jour:.0f} % de "forme du jour", environ **{pct_jour+pct_bruit:.0f} % de la variance
+      ne sera jamais explicable** avec les features de contexte accessibles.
+    - **Asymétrie de granularité pour `reprise_density`** : significative ici dans le mixte (p ≈ 0.04),
+      non-significative dans l'OLS par-sortie du nb 07 (p ≈ 0.35). Lecture : la régularité joue
+      sur la variance intra-sortie, pas sur la pace moyenne par sortie.
+    - **{n_accompagne} sorties flaggées accompagnées** sur {len(df_act)} : coefficient basé sur peu d'observations.
+    - **{n_sans_desc} sorties sans description Strava** : non flaggables, biais de non-flaggage possible.
+    - **Effet thermique brut non-significatif dans le mixte final** une fois `is_accompagne` ajouté :
+      confusion saisonnière (sorties accompagnées concentrées en été chaud). La figure météo repose
+      sur le modèle OLS par-sortie qui isole mieux l'effet.
+    - **Typologie cluster v3** (page `8_Clusters`) : descriptivement riche mais ne gagne rien
+      dans le mixte au-delà d'`is_accompagne` → résultat négatif honnête.
+    - **FC exclue** du modèle principal (seulement sorties post-Garmin la fournissent).
     """)
