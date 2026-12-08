@@ -140,11 +140,10 @@ print("\n=== Push activities_enriched (cluster + cluster_name) ===")
 df_push = df.copy().drop(columns=["cluster", "cluster_name"], errors="ignore")
 df_push = df_push.merge(dfs[["id", "cluster_solo", "cluster_name_solo"]],
                         on="id", how="left")
-df_push["cluster"] = df_push["cluster_solo"].fillna(-1).astype(int)
+# cluster_solo : 1..4 pour solo exploitables, NaN pour non classifiables
+# On shift 1..4 → 2..5 en préservant NaN, puis on force 0 pour accompagnée
+df_push["cluster"] = df_push["cluster_solo"] + 1
 df_push.loc[df_push["is_accompagne"] == 1, "cluster"] = 0
-df_push["cluster"] = df_push["cluster"].where(df_push["cluster"] == 0,
-                                              df_push["cluster"] + 1)
-df_push["cluster"] = df_push["cluster"].replace(-1, np.nan)
 df_push["cluster_name"] = df_push["cluster_name_solo"]
 df_push.loc[df_push["is_accompagne"] == 1, "cluster_name"] = "Sortie accompagnée"
 df_push = df_push.drop(columns=["cluster_solo", "cluster_name_solo"])
