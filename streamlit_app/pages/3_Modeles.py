@@ -94,7 +94,7 @@ with onglet_km:
         hovertemplate="%{x} s/km<br>%{y} sorties<extra></extra>"))
     fig.add_vline(x=km["gain_moyen"], line=dict(color=STRAVA_ORANGE, width=2),
                   annotation_text=f"Moyenne : {nb(km['gain_moyen'])} s/km",
-                  annotation_position="top right")
+                  annotation_position="top")
     style(fig, hauteur=330)
     fig.update_xaxes(title="Accélération estimée entre le début et la fin (s/km)")
     fig.update_yaxes(title="Sorties")
@@ -144,16 +144,23 @@ with onglet_robustesse:
     parts_regles = km["parts_regles"]
     st.dataframe(pd.DataFrame({
         "Définition": robustesse["regle"],
-        "Sorties accompagnées": [nb(n) if n else "–" for n in robustesse["n_acc"]],
-        "Effet (s/km)": [nb(e, signe=True) if pd.notna(e) else "–" for e in robustesse["effet"]],
-        "R² ajusté, par sortie": [nb(r, 2) for r in robustesse["r2"]],
-        "Variance expliquée, par km": [
+        "Sorties": [nb(n) if n else "–" for n in robustesse["n_acc"]],
+        "Effet par sortie": [
+            nb(e, signe=True) if pd.notna(e) else "–" for e in robustesse["effet"]],
+        "Effet par km": [
+            nb(e, signe=True) if pd.notna(e) else "–"
+            for e in (km["effets_regles"][r] for r in robustesse["regle"])],
+        "R² ajusté": [nb(r, 2) for r in robustesse["r2"]],
+        "Variance expliquée": [
             f"{nb(parts_regles[r]['contexte'] + parts_regles[r]['avancement'])} %"
             for r in robustesse["regle"]],
         "Température × soleil": [p_txt(p) for p in robustesse["p_soleil"]],
     }), hide_index=True, width="stretch")
+    st.caption("Effets en s/km. Le R² ajusté et le test température × soleil viennent du modèle par "
+               "sortie, la variance expliquée du modèle par kilomètre. Ce dernier ne garde que les "
+               "sorties d'au moins 3 km complets : les deux effets diffèrent donc un peu.")
     st.markdown(
-        f"**Courir accompagné reste associé à une allure plus lente** : "
+        f"**Courir accompagné reste associé à une allure plus lente** : par sortie, "
         f"{nb(mention['effet'], signe=True)} s/km avec la mention seule, contre "
         f"{nb(retenue['effet'], signe=True)} avec la règle retenue. Le seuil gonfle l'effet. À l'inverse, "
         "la mention seule le dilue, car elle compte aussi les sorties où l'autre suivait mon rythme. "

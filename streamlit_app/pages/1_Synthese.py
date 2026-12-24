@@ -2,13 +2,12 @@
 import plotly.graph_objects as go
 import streamlit as st
 
-from models import REGLES, modele_km, modele_sortie
+from models import REGLES, modele_km
 from utils import (AMBRE, GRIS, GRIS_CLAIR, PAPER_BG, STRAVA_ORANGE, afficher,
                    load_sorties, nb, style)
 
 df = load_sorties()
 km = modele_km()
-sortie = modele_sortie()
 
 st.title("Qu'est-ce qui explique mon allure de course\u00a0?")
 st.markdown(
@@ -57,29 +56,28 @@ st.caption(
 
 # Effets principaux
 st.header("Trois effets à retenir", divider="gray")
-effets = sortie["effets"].set_index("effet")
+effets = km["coefs"]["coef"]
 c1, c2, c3 = st.columns(3)
 with c1:
-    st.metric("Courir accompagné", f"{nb(effets.loc['Courir accompagné', 's_km'], signe=True)} s/km")
+    st.metric("Courir accompagné", f"{nb(effets['is_accompagne'], signe=True)} s/km")
     st.markdown("C'est l'écart le plus net : je m'adapte au rythme de l'autre.")
 with c2:
-    st.metric("5 km de plus", f"{nb(effets.loc['5 km de plus', 's_km'], signe=True)} s/km")
+    st.metric("5 km de plus", f"{nb(5 * effets['distance_km'], signe=True)} s/km")
     st.markdown("Plus la sortie est longue, plus je cours lentement.")
 with c3:
-    st.metric("Du début à la fin d'une sortie", f"{nb(-km['gain_moyen'], signe=True)} s/km")
+    st.metric("Du début à la fin d'une sortie", f"{nb(effets['fraction_completed'], signe=True)} s/km")
     st.markdown("J'accélère en moyenne, mais l'ampleur dépend de la sortie.")
-st.caption("Effets estimés toutes choses égales par ailleurs. Un signe moins veut dire plus rapide.")
+st.caption("Effets estimés par le modèle au kilomètre, toutes choses égales par ailleurs. Un signe moins veut dire plus rapide.")
 
 # Limites
-robustesse = sortie["robustesse"].set_index("regle")
 sans_seuil = list(REGLES)[1]
 part_sans_seuil = km["parts_regles"][sans_seuil]
 st.header("Limites", divider="gray")
 st.markdown(f"""
 - **Un seul coureur.** Les résultats décrivent mon allure, pas celle des coureurs en général.
 - **La variable « accompagnée » dépend en partie de l'allure**, car la règle exige au moins 6:00 min/km.
-  Sans ce seuil, l'effet passe de {nb(robustesse.iloc[0]['effet'], signe=True)} à
-  {nb(robustesse.loc[sans_seuil, 'effet'], signe=True)} s/km et la part expliquée de {nb(expliquee)} à
+  Sans ce seuil, l'effet passe de {nb(effets['is_accompagne'], signe=True)} à
+  {nb(km['effets_regles'][sans_seuil], signe=True)} s/km et la part expliquée de {nb(expliquee)} à
   {nb(part_sans_seuil['contexte'] + part_sans_seuil['avancement'])} %.
 - **Des associations, pas des causes.** Je n'ai rien contrôlé : ce sont mes sorties telles quelles.
 """)

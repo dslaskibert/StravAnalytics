@@ -3,13 +3,11 @@ import numpy as np
 import plotly.graph_objects as go
 import streamlit as st
 
-from models import tests_complementaires
+from models import stabilite_typologie, tests_complementaires
 from utils import (BLEU, STRAVA_ORANGE, afficher, axe_allure, format_pace, load_sorties, nb, p_txt,
                    style)
 
 ACCOMPAGNEE = "Sortie accompagnée"
-# Stabilité mesurée sur 100 rééchantillonnages à 90 % (nb 16)
-ARI_BOOTSTRAP = 0.43
 
 toutes = load_sorties()
 if "cluster_name" not in toutes.columns or toutes["cluster_name"].isna().all():
@@ -19,6 +17,7 @@ if "cluster_name" not in toutes.columns or toutes["cluster_name"].isna().all():
 
 df = toutes[toutes["cluster_name"].notna()].copy()
 tests = tests_complementaires()
+ari = stabilite_typologie()
 
 st.title("Types de sorties")
 st.markdown(
@@ -32,8 +31,9 @@ c1, c2, c3 = st.columns(3)
 c1.metric("Types", df["cluster_name"].nunique())
 c2.metric("Sorties classées", f"{len(df)} sur {len(toutes)}",
           help="Les autres sont trop courtes, ou trop anciennes pour avoir une forme récente calculée.")
-c3.metric("Stabilité (ARI)", nb(ARI_BOOTSTRAP, 2),
-          help="1 : les mêmes groupes reviennent à chaque rééchantillonnage. 0 : pas mieux que le hasard.")
+c3.metric("Stabilité (ARI)", nb(ari[4], 2),
+          help="Moyenne sur 100 tirages de 90 % des sorties. 1 : les groupes ne changent pas. "
+               "0 : pas mieux que le hasard.")
 
 st.header("Ce qui caractérise chaque type", divider="gray")
 variables = {
@@ -93,8 +93,8 @@ st.markdown(
 st.header("Comment utiliser cette typologie", divider="gray")
 st.markdown(f"""
 - **Pour décrire, pas pour prédire.** Elle résume bien mes habitudes, mais n'améliore pas les modèles.
-- **Des frontières floues.** Avec un ARI de {nb(ARI_BOOTSTRAP, 2)}, une partie des sorties change de
-  groupe quand on rééchantillonne. Les types ne sont pas des catégories nettes.
-- **Quatre groupes, un compromis.** Trois groupes seraient plus stables, mais ils ne feraient pas
-  ressortir les reprises après une pause.
+- **Des frontières floues.** Avec un ARI de {nb(ari[4], 2)}, beaucoup de sorties changent de groupe
+  quand on en retire 10 %. Les types ne sont pas des catégories nettes.
+- **Quatre groupes, un choix de lecture.** Avec trois, la stabilité est du même ordre
+  ({nb(ari[3], 2)}) et les reprises après une pause se mélangent aux footings d'été.
 """)

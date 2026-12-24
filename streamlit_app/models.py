@@ -8,8 +8,11 @@ import pandas as pd
 import statsmodels.formula.api as smf
 import streamlit as st
 from diptest import diptest
+from scipy.cluster.hierarchy import fcluster, linkage
 from scipy.stats import chi2
+from sklearn.metrics import adjusted_rand_score
 from sklearn.mixture import GaussianMixture
+from sklearn.preprocessing import StandardScaler
 
 from utils import DUREE_CACHE, load_km, load_sorties
 
@@ -154,6 +157,9 @@ def modele_km():
         "sigma": np.sqrt(inter + intra) * 60,
         "parts": parts[next(iter(REGLES))],
         "parts_regles": parts,
+        "effets_regles": {
+            nom: float(modeles[nom].fe_params[v]) * 60 if v else np.nan for nom, v in REGLES.items()
+        },
         "coefs": coefs,
         "gain_moyen": -60 * moyenne,
         "gains": gains,
@@ -199,4 +205,29 @@ def tests_complementaires():
         "p_niveaux": rapport(base, niveaux),
         "p_pentes": rapport(niveaux, pentes),
         "dbic_pentes": pentes.bic - niveaux.bic,
+    }
+
+
+@st.cache_resource(ttl=DUREE_CACHE, show_spinner="Stabilité de la typologie…")
+def stabilite_typologie(tirages=100, part=0.9):
+    """Refait la classification de Ward sur des tirages de 90 % des sorties solo (nb 16).
+
+    Renvoie, pour 3 et 4 groupes, l'ARI moyen entre la partition complète et celle du tirage.
+    """
+    df = load_sorties()
+    df = df[(df["is_accompagne"] == 0) & df["cluster_name"].notna()]
+    x = np.column_stack([
+        np.log1p(df["distance_km"]), np.sqrt(df["elev_per_km"]), df["weather_temperature"],
+        df["sun_load"], df["pace_last_5_mean"], np.log1p(df["days_since_last"]),
+        df["reprise_density"],
+    ])
+
+    def ward(donnees, k):
+        return fcluster(linkage(StandardScaler().fit_transform(donnees), "ward"), k, "maxclust")
+
+    hasard = np.random.default_rng(42)
+    lots = [hasard.choice(len(x), int(part * len(x)), replace=False) for _ in range(tirages)]
+    return {
+        k: float(np.mean([adjusted_rand_score(ward(x, k)[lot], ward(x[lot], k)) for lot in lots]))
+        for k in (3, 4)
     }
